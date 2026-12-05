@@ -6,3 +6,4 @@
  */
 export * from './routes.js';
 export {Router} from './router.js';
+export {RouterProgressBar} from './progress.js';

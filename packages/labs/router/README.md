@@ -197,6 +197,48 @@ or dynamically install new routes:
 
 `goto()` returns a Promise that resolves when any triggered async `enter()` callbacks have completed.
 
+`goto(pathname, options?)` resolves to a `GotoResult` with `{committed, outcome, navigation}` where `outcome` is `'committed'`, `'rejected'` (an `enter()` guard returned `false`), or `'superseded'` (a newer navigation started before this one settled).
+
+#### Concurrent navigations, sequencing, and cancellation
+
+Every navigation is issued a monotonically increasing sequence id carried by a shared `Navigation` token. Only the newest navigation can commit its route state: if two links are clicked in quick succession and the first navigation's `enter()` guard resolves late, the stale result is discarded instead of overwriting the page of the latest click.
+
+When a parent `Routes` controller propagates a trailing `/*` tail match to a child controller it passes the same `Navigation` token, so the parent and child share one sequence. A slow child guard therefore cannot leave the parent on the new list page while the child outlet still shows the old detail page. `routes.navigationId` exposes the committed sequence id for correlation.
+
+The root `Router` updates the address bar with `pushState` when a link is clicked, before guards run. If a guard rejects the navigation (or it is otherwise cancelled), the `Router` restores the pathname of the last committed route with `history.replaceState`, so the address bar always matches the rendered outlet and the rejected target does not remain as the current history entry. A superseded navigation needs no history repair because the newer click already moved the address to its own target.
+
+The initial `goto()` performed when the `Router` connects is treated as a **takeover** of the content already rendered by first paint (for example server-rendered HTML). It passes `{takeover: true}`, emits no navigation-start event, and does not drive the progress bar, so hydration does not flash the bar or empty the outlet.
+
+#### Navigation progress and active menu
+
+A navigation exposes lifecycle state through `routes.navigation` (`{phase, id, pathname, takeover}` with `phase` of `'idle'`, `'started'`, `'committed'`, or `'cancelled'`) and dispatches a bubbling, composed `lit-router-navigation` event (`RoutesNavigationEvent`) on the host element (listen on `window` and filter by `event.routes === router`).
+
+`routes.isActive(pathname)` is the menu-highlight helper: it points at the clicked target as soon as a navigation starts (before guards resolve and before the outlet renders) and falls back to the last committed path if the guard rejects. Bind it to `aria-current="page"` or an `active` class:
+
+```ts
+html`<a
+  href="/projects"
+  aria-current=${this._router.isActive('/projects') ? 'page' : undefined}
+  >Projects</a
+>`;
+```
+
+The package also ships a ready-made top progress bar, `<lit-router-progress>`, which subscribes to the root `Router`'s navigation events and shows an animated fill while a navigation is in flight:
+
+```ts
+import {RouterProgressBar} from '@lit-labs/router/progress.js';
+
+render() {
+  return html`
+    <lit-router-progress .router=${this._router}></lit-router-progress>
+    <header>...</header>
+    ${this._router.outlet()}
+  `;
+}
+```
+
+The bar is silent for the initial takeover navigation. Its colors and thickness are customized with CSS custom properties such as `--lit-router-progress-color` and `--lit-router-progress-height`.
+
 #### `link()`
 
 Components need to generate links to resources within the app. It's desirable to not require that link generation has global knowledge of URLs, so links should be able to be generated with either only local information, or with abstracted parameters. `routes.link()` helps generate different kinds of links:

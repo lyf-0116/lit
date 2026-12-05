@@ -34,6 +34,11 @@
       "types": "./development/routes.d.ts",
       "development": "./development/routes.js",
       "default": "./routes.js"
+    },
+    "./progress.js": {
+      "types": "./development/progress.d.ts",
+      "development": "./development/progress.js",
+      "default": "./progress.js"
     }
   },
   "files": [
@@ -41,7 +46,8 @@
     "!/development/test/",
     "/index.{d.ts,d.ts.map,js,js.map}",
     "/router.{d.ts,d.ts.map,js,js.map}",
-    "/routes.{d.ts,d.ts.map,js,js.map}"
+    "/routes.{d.ts,d.ts.map,js,js.map}",
+    "/progress.{d.ts,d.ts.map,js,js.map}"
   ],
   "scripts": {
     "build": "wireit",
