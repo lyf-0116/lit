@@ -18,6 +18,7 @@ import {
 import {
   animate,
   Animate,
+  AnimateController,
   Options,
   CSSValues,
   fadeIn,
@@ -36,6 +37,20 @@ if (DEV_MODE) {
 
 const isSafari = /apple/i.test(navigator.vendor);
 const testSkipSafari = isSafari ? test.skip : test;
+
+const waitForCondition = async (
+  predicate: () => boolean,
+  timeout = 5000,
+  interval = 20
+) => {
+  const started = Date.now();
+  while (!predicate()) {
+    if (Date.now() - started > timeout) {
+      throw new Error('Timed out waiting for condition');
+    }
+    await sleep(interval);
+  }
+};
 
 /**
  * TODO
@@ -662,6 +677,108 @@ const testSkipSafari = isSafari ? test.skip : test;
     await el.updateComplete;
     await disconnectAnimate!.finished;
     assert.equal(startCalls, 4);
+  });
+
+  // Regression: an "out" sequence waits a frame before re-attaching and
+  // playing the exit, then removes the node. If the card is re-connected
+  // during that window (the user re-opens it), the same directive instance is
+  // reconnected and must take the exit over with its "in" animation instead
+  // of the stale exit finishing and removing the live card. The shared
+  // controller completion must also settle once for the takeover run rather
+  // than early or never.
+  test('animates out and re-attaches during exit', async () => {
+    let cardAnimate: Animate | undefined;
+    let cardElement: HTMLElement | undefined;
+    let startCount = 0;
+    let controllerCompleteCount = 0;
+
+    class ReattachCard extends LitElement {
+      static override styles = css`
+        :host {
+          display: block;
+        }
+        .card {
+          display: block;
+          width: 100px;
+          height: 100px;
+          background: #36c;
+        }
+      `;
+
+      readonly motionController = new AnimateController(this, {
+        onComplete: () => {
+          controllerCompleteCount++;
+        },
+      });
+
+      override render() {
+        return html`<div
+          class="card"
+          ${animate({
+            id: 'reattach-card',
+            inId: 'reattach-card',
+            in: fadeIn,
+            out: flyBelow,
+            keyframeOptions: {duration: 120},
+            onStart: (animateDirective) => {
+              cardAnimate = animateDirective;
+              cardElement = animateDirective.element as HTMLElement;
+              startCount++;
+            },
+          })}
+        >
+          Card
+        </div>`;
+      }
+    }
+    customElements.define(generateElementName(), ReattachCard);
+
+    const panel = new ReattachCard();
+    container.append(panel);
+    await panel.updateComplete;
+    await waitForCondition(() => startCount === 1 && !!cardAnimate);
+    await cardAnimate!.finished;
+    await waitForCondition(() => controllerCompleteCount >= 1);
+
+    const card = panel.shadowRoot!.querySelector('.card') as HTMLElement;
+    assert.equal(card, cardElement);
+    assert.isTrue(card.isConnected, 'card is connected after initial render');
+
+    // Collapse the card: detaching the panel runs the directive's async out
+    // sequence, which starts with a one-frame wait.
+    container.removeChild(panel);
+
+    // Re-open the same card inside that wait: the whole subtree is connected
+    // again and the same directive receives `reconnected()`.
+    container.append(panel);
+
+    // The takeover plays the "in" animation (a second start) and settles the
+    // controller group completion for the newest run.
+    await waitForCondition(() => startCount === 2);
+    await cardAnimate!.finished;
+    await waitForCondition(() => controllerCompleteCount === 2);
+    assert.equal(panel.motionController.clients.size, 0);
+    await panel.motionController.finished();
+
+    // The stale out flow must not have removed the live card, and the
+    // interrupted position record must not leak into a later animation.
+    assert.isTrue(
+      card.isConnected,
+      're-attached card stays in the document after the interrupted exit'
+    );
+
+    // A later, uninterrupted collapse still runs the out animation and removes
+    // the card, proving the panel/directive are not stuck after the race.
+    container.removeChild(panel);
+    await waitForCondition(
+      () => cardAnimate?.webAnimation?.playState === 'running' && startCount === 3
+    );
+    await cardAnimate!.finished;
+    await sleep(50);
+    assert.isFalse(
+      card.isConnected,
+      'a subsequent normal exit still removes the card'
+    );
   });
 
   // TODO(sorvell) This is too flakey on Safari.

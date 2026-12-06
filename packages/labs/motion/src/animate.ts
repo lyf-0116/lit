@@ -23,6 +23,13 @@ let z = 0;
 const disconnectedProps = new Map<unknown, CSSValues>();
 const renderedHosts = new WeakSet<ReactiveControllerHost>();
 
+// Tracks an in-flight "out" sequence so a reconnect can take it over.
+type OutRun = {
+  runId: number;
+  superseded: boolean;
+  takeoverStarted?: boolean;
+};
+
 export type Options = {
   // Options used for the animation
   keyframeOptions?: KeyframeAnimationOptions;
@@ -190,7 +197,14 @@ export class Animate extends AsyncDirective {
   optionsOrCallback?: (() => Options) | Options;
 
   finished!: Promise<void>;
-  private _resolveFinished?: () => void;
+  // Monotonic id of the current animation run. `prepare()` starts a new run;
+  // async sequences and the controller use it to ignore a run that was
+  // superseded by a reconnect takeover.
+  private _runId = 0;
+  private _finishResolvers = new Map<number, () => void>();
+  private _outRun?: OutRun;
+  private _outPromise?: Promise<void>;
+  private _animationRunId?: number;
 
   constructor(part: PartInfo) {
     super(part);
@@ -202,16 +216,29 @@ export class Animate extends AsyncDirective {
     this.createFinished();
   }
 
-  createFinished() {
-    this.resolveFinished?.();
-    this.finished = new Promise((r) => {
-      this._resolveFinished = r;
-    });
+  /**
+   * Id of the animation run currently owned by this directive.
+   * @internal Used by `AnimateController` to discard completion waiters from
+   * runs superseded by a reconnect takeover.
+   */
+  get runId() {
+    return this._runId;
   }
 
-  async resolveFinished() {
-    this._resolveFinished?.();
-    this._resolveFinished = undefined;
+  createFinished(): number {
+    const runId = ++this._runId;
+    this.finished = new Promise<void>((resolve) => {
+      this._finishResolvers.set(runId, resolve);
+    });
+    return runId;
+  }
+
+  // Settles the completion promise of a specific run. A superseded run still
+  // settles its own promise so its controller waiter can observe the newer
+  // run id and stand down.
+  resolveFinished(runId: number = this._runId) {
+    this._finishResolvers.get(runId)?.();
+    this._finishResolvers.delete(runId);
   }
 
   render(_options?: (() => Options) | Options) {
@@ -326,7 +353,13 @@ export class Animate extends AsyncDirective {
     ) {
       return;
     }
-    this.prepare();
+    const runId = this.prepare();
+    await this._playEnter(runId);
+  }
+
+  // Measures the current DOM state and starts the "in"/layout animation for a
+  // run. Shared by the normal render update and a reconnect takeover.
+  private async _playEnter(runId: number) {
     // Wait for rendering so any sub-elements have a chance to render.
     await animationFrame;
     let frames: Keyframe[] | undefined;
@@ -374,7 +407,7 @@ export class Animate extends AsyncDirective {
         frames = [...this.options.in, {}];
       }
     }
-    noAwait(this.animate(frames, animationOptions));
+    noAwait(this.animate(frames, animationOptions, runId));
   }
 
   resetStyles() {
@@ -391,10 +424,20 @@ export class Animate extends AsyncDirective {
     this.webAnimation?.cancel();
   }
 
-  override reconnected() {}
+  // A reconnect while an "out" sequence is still in flight takes the sequence
+  // over: the stale exit is cancelled/superseded and the returning element
+  // plays its "in" animation instead of being removed.
+  override reconnected() {
+    const outRun = this._outRun;
+    if (outRun && !outRun.takeoverStarted) {
+      outRun.takeoverStarted = true;
+      outRun.superseded = true;
+      void this._takeOverOut(outRun);
+    }
+  }
 
   // Experimental animate out functionality.
-  override async disconnected() {
+  override disconnected() {
     if (!this._shouldAnimate) {
       return;
     }
@@ -404,64 +447,155 @@ export class Animate extends AsyncDirective {
     if (this.options.out === undefined) {
       return;
     }
-    this.prepare();
-    await animationFrame();
-    if (this._parentNode?.isConnected) {
-      // put element back in DOM
-      const ref =
-        this._nextSibling && this._nextSibling.parentNode === this._parentNode
-          ? this._nextSibling
-          : null;
-      this._parentNode.insertBefore(this.element, ref);
-      // Optionally move element back to its position before it was detached.
-      if (this.options.stabilizeOut) {
-        // Measure current position after re-attaching.
-        const shifted = this._measure();
-        this.log('stabilizing out');
-        // TODO(sorvell): these nudges could conflict with existing styling
-        // or animation but setting left/top should be rare, especially via
-        // animation.
-        const left =
-          (this._fromValues!['left'] as number) - (shifted['left'] as number);
-        const top =
-          (this._fromValues!['top'] as number) - (shifted['top'] as number);
-        const isStatic = getComputedStyle(this.element).position === 'static';
-        if (isStatic && (left !== 0 || top !== 0)) {
-          this.element.style.position = 'relative';
-        }
-        if (left !== 0) {
-          this.element.style.left = left + 'px';
-        }
-        if (top !== 0) {
-          this.element.style.top = top + 'px';
-        }
+    const runId = this.prepare();
+    const outRun: OutRun = {runId, superseded: false};
+    this._outRun = outRun;
+    this._outPromise = this._playOut(outRun);
+    this._outPromise.finally(() => {
+      if (this._outRun === outRun) {
+        this._outRun = undefined;
       }
+    });
+  }
+
+  private _isSuperseded(outRun: OutRun) {
+    return outRun.superseded || outRun.runId !== this._runId;
+  }
+
+  private async _playOut(outRun: OutRun) {
+    const {runId} = outRun;
+    // Capture position state before the frame wait: directive state may change
+    // while awaiting (e.g. a reconnect takes the out run over).
+    const fromValues = this._fromValues;
+    await animationFrame();
+    if (this._isSuperseded(outRun)) {
+      this.resolveFinished(runId);
+      return;
+    }
+    this._reattachForOut(fromValues);
+    if (this._isSuperseded(outRun)) {
+      this.resolveFinished(runId);
+      return;
     }
     // These inherit from ancestors. This allows easier synchronization of
     // child `animate`s within ancestor `animate`s.
     const keyframeOptions = this._calculateKeyframeOptions(
       this.options.keyframeOptions
     );
-    await this.animate(this.options.out, keyframeOptions);
+    await this.animate(this.options.out, keyframeOptions, runId);
+    if (this._isSuperseded(outRun)) {
+      // A reconnect takeover now owns the element; the stale exit must not
+      // remove the card from the document.
+      return;
+    }
     this.element.remove();
   }
 
+  // Puts the element back at its recorded parent/position before playing the
+  // out animation.
+  private _reattachForOut(fromValues?: CSSValues) {
+    if (!this._parentNode?.isConnected) {
+      return;
+    }
+    // put element back in DOM
+    const ref =
+      this._nextSibling && this._nextSibling.parentNode === this._parentNode
+        ? this._nextSibling
+        : null;
+    this._parentNode.insertBefore(this.element, ref);
+    // Optionally move element back to its position before it was detached.
+    if (this.options.stabilizeOut) {
+      // Measure current position after re-attaching.
+      const shifted = this._measure();
+      this.log('stabilizing out');
+      // TODO(sorvell): these nudges could conflict with existing styling
+      // or animation but setting left/top should be rare, especially via
+      // animation.
+      const recorded = fromValues ?? this._fromValues;
+      const left =
+        (recorded?.['left'] as number) - (shifted['left'] as number);
+      const top =
+        (recorded?.['top'] as number) - (shifted['top'] as number);
+      const isStatic = getComputedStyle(this.element).position === 'static';
+      if (isStatic && (left !== 0 || top !== 0)) {
+        this.element.style.position = 'relative';
+      }
+      if (left !== 0) {
+        this.element.style.left = left + 'px';
+      }
+      if (top !== 0) {
+        this.element.style.top = top + 'px';
+      }
+    }
+  }
+
+  // Handles a reconnect that lands while an out sequence is running. The stale
+  // exit is unwound first (cancelling its animation and awaiting its cleanup),
+  // then a fresh "in"/layout run takes over so its prepared frames are never
+  // cleared by the old run's finalization.
+  private async _takeOverOut(outRun: OutRun) {
+    // The interrupted out's position record is single-consumption state keyed
+    // by id/inId. Drop it so it cannot be consumed by an unrelated card's
+    // later fly-in and send it off from a stale position.
+    if (this.options.id !== undefined) {
+      disconnectedProps.delete(this.options.id);
+    }
+    // Advance the generation immediately: the out run's controller waiter and
+    // finalization now recognize themselves as superseded.
+    const runId = this.prepare();
+    // Cancel the out animation once it has started; this settles the out
+    // `animate()` await and runs its generation-aware cleanup.
+    if (this._animationRunId === outRun.runId) {
+      this.webAnimation?.cancel();
+    }
+    // Wait for the stale out sequence to unwind before preparing the return
+    // run, so its cleanup cannot clear the frames/state of the takeover.
+    try {
+      await this._outPromise;
+    } catch {
+      // The out sequence is expected to settle; ignore unexpected failures.
+    }
+    // A newer out run may have started (rapid disconnect/reconnect cycling);
+    // it owns the element now.
+    if (this._outRun && this._outRun !== outRun) {
+      return;
+    }
+    if (!this.element.isConnected) {
+      this._reattachForOut(this._fromValues);
+    }
+    // Let the cancelled exit's effect and layout settle before measuring the
+    // return animation.
+    await animationFrame();
+    try {
+      await this._playEnter(runId);
+    } catch {
+      this.resolveFinished(runId);
+    }
+  }
+
   prepare() {
-    this.createFinished();
+    return this.createFinished();
   }
 
   start() {
     this.options.onStart?.(this);
   }
 
-  didFinish(didAnimate: boolean) {
+  // Finalizes an animation run. The run always settles its own completion
+  // promise so its controller waiter can observe the run id. A run that has
+  // been superseded by a newer generation (e.g. a reconnect takeover) must not
+  // clear the newer run's prepared frames or announce completion.
+  didFinish(didAnimate: boolean, runId: number = this._runId) {
+    this.resolveFinished(runId);
+    if (runId !== this._runId) {
+      return;
+    }
     if (didAnimate) {
       this.options.onComplete?.(this);
     }
     this._fromValues = undefined;
     this.animatingProperties = undefined;
     this.frames = undefined;
-    this.resolveFinished();
   }
 
   private _getAncestors() {
@@ -577,7 +711,8 @@ export class Animate extends AsyncDirective {
 
   protected async animate(
     frames: Keyframe[] | undefined,
-    options = this.options.keyframeOptions
+    options = this.options.keyframeOptions,
+    runId: number = this._runId
   ) {
     this.start();
     this.frames = frames;
@@ -591,6 +726,7 @@ export class Animate extends AsyncDirective {
         this.log('animate', [frames, options]);
         didAnimate = true;
         this.webAnimation = this.element.animate(frames, options);
+        this._animationRunId = runId;
         const controller = this.getController();
         noAwait(controller?.add(this));
         try {
@@ -601,7 +737,7 @@ export class Animate extends AsyncDirective {
         controller?.remove(this);
       }
     }
-    this.didFinish(didAnimate);
+    this.didFinish(didAnimate, runId);
     return didAnimate;
   }
 

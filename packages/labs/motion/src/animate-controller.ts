@@ -56,7 +56,16 @@ export class AnimateController {
       animate.webAnimation?.pause();
     }
     this.pendingComplete = true;
+    // Capture the run generation whose completion promise is awaited below.
+    // A reconnect takeover may advance the directive to a newer run while this
+    // waiter is suspended; in that case this waiter belongs to the superseded
+    // run and must not settle the group completion (which the newest run's
+    // waiter is responsible for).
+    const runId = animate.runId;
     await animate.finished;
+    if (animate.runId !== runId) {
+      return;
+    }
     if (this.pendingComplete && !this.isAnimating) {
       this.pendingComplete = false;
       this.onComplete?.();
