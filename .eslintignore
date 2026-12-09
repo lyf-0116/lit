@@ -173,6 +173,8 @@ packages/tests/**/web-test-runner.config.js
 packages/tests/**/web-test-runner.config.js.map
 packages/tests/**/web-test-runner.config.d.ts
 packages/tests/**/web-test-runner.config.d.ts.map
+packages/tests/**/web-test-runner.local.config.js
+packages/tests/**/web-test-runner.no-adopted-stylesheets.config.js
 
 packages/ts-transformers/*.js
 packages/ts-transformers/*.js.map

@@ -934,6 +934,12 @@ export abstract class ReactiveElement
    * returns the array of styles to apply to the element.
    * Override this method to integrate into a style management system.
    *
+   * Styles declared on superclasses are gathered automatically: there is no
+   * need for a subclass to spread or re-declare its base class styles. Each
+   * unique style entry (including shared token registries) is kept once, with
+   * base class styles preceding subclass styles, so editing a base class's
+   * styles takes effect in every subclass without touching them.
+   *
    * Styles are deduplicated preserving the _last_ instance in the list. This
    * is a performance optimization to avoid duplicated styles that can occur
    * especially when composing via subclassing. The last item is kept to try
@@ -946,18 +952,48 @@ export abstract class ReactiveElement
   protected static finalizeStyles(
     styles?: CSSResultGroup
   ): Array<CSSResultOrNative> {
-    const elementStyles = [];
-    if (Array.isArray(styles)) {
-      // Dedupe the flattened array in reverse order to preserve the last items.
-      // Casting to Array<unknown> works around TS error that
-      // appears to come from trying to flatten a type CSSResultArray.
-      const set = new Set((styles as Array<unknown>).flat(Infinity).reverse());
-      // Then preserve original order by adding the set items in reverse order.
-      for (const s of set) {
-        elementStyles.unshift(getCompatibleStyle(s as CSSResultOrNative));
+    // Gather `styles` from the whole constructor chain so inherited styles
+    // never have to be re-declared or spread manually. The result is ordered
+    // base class first, subclass last, giving subclass styles precedence.
+    //
+    // `finalize()` passes this class's own `static styles` as `styles`; use it
+    // directly for the most-derived class so its getter runs at most once, and
+    // only walk the chain for superclass contributions.
+    const ownStyleGroups: Array<CSSResultGroup> =
+      styles !== undefined ? [styles] : [];
+    let superclass = getPrototypeOf(this) as typeof ReactiveElement | null;
+    // Direct invocation without an argument: fall back to the receiver's own
+    // declared styles.
+    if (
+      styles === undefined &&
+      this.hasOwnProperty(JSCompiler_renameProperty('styles', this))
+    ) {
+      ownStyleGroups.push(this.styles as CSSResultGroup);
+    }
+    while (
+      superclass !== null &&
+      superclass !== (ReactiveElement as unknown as typeof ReactiveElement)
+    ) {
+      if (
+        superclass.hasOwnProperty(
+          JSCompiler_renameProperty('styles', superclass)
+        )
+      ) {
+        ownStyleGroups.push(superclass.styles as CSSResultGroup);
       }
-    } else if (styles !== undefined) {
-      elementStyles.push(getCompatibleStyle(styles));
+      superclass = getPrototypeOf(superclass) as typeof ReactiveElement | null;
+    }
+    // Casting to Array<unknown> works around TS error that appears to come
+    // from trying to flatten a type CSSResultArray with flat(Infinity).
+    const flattened = (ownStyleGroups.reverse() as Array<unknown>).flat(
+      Infinity
+    ) as Array<CSSResultOrNative>;
+    // Dedupe in reverse order so the last occurrence wins the cascade, then
+    // restore the original ordering.
+    const deduped = new Set(flattened.reverse());
+    const elementStyles: Array<CSSResultOrNative> = [];
+    for (const style of deduped) {
+      elementStyles.unshift(getCompatibleStyle(style));
     }
     return elementStyles;
   }
